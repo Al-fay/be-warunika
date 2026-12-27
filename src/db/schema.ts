@@ -111,3 +111,4 @@ export type Store = typeof stores.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Session = typeof sessions.$inferSelect;
 export type AuthEventType = (typeof authEventType.enumValues)[number];
+export type UserRole = (typeof userRole.enumValues)[number];
