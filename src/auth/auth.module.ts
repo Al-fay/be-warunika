@@ -8,6 +8,8 @@ import { AuthController } from './auth.controller.js';
 import { AuthService } from './auth.service.js';
 import { AuthGuard } from './auth.guard.js';
 import { RolesGuard } from './roles.js';
+import { MailService } from './mail.service.js';
+import { OtpService } from './otp.service.js';
 
 @Module({
   imports: [
@@ -34,6 +36,8 @@ import { RolesGuard } from './roles.js';
   providers: [
     PasswordService,
     TokenService,
+    MailService,
+    OtpService,
     AuthService,
     AuthGuard,
     RolesGuard,

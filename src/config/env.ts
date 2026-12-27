@@ -46,11 +46,29 @@ export const envSchema = z
       .max(3600)
       .default(900),
     REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(30),
+    RESEND_API_KEY: z.string().startsWith('re_', 'harus diawali re_'),
+    MAIL_FROM: z.string().min(3).max(200),
+    OTP_HMAC_SECRET: secret,
+    MAIL_DRY_RUN: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((v) => v === 'true'),
   })
   // Satu kunci untuk dua keperluan melemahkan keduanya
-  .refine((e) => e.JWT_ACCESS_SECRET !== e.AUDIT_HMAC_SECRET, {
-    message: 'JWT_ACCESS_SECRET dan AUDIT_HMAC_SECRET tidak boleh sama',
-    path: ['AUDIT_HMAC_SECRET'],
+  .refine(
+    (e) =>
+      new Set([e.JWT_ACCESS_SECRET, e.AUDIT_HMAC_SECRET, e.OTP_HMAC_SECRET])
+        .size === 3,
+    {
+      message:
+        'JWT_ACCESS_SECRET, AUDIT_HMAC_SECRET, dan OTP_HMAC_SECRET harus berbeda',
+      path: ['OTP_HMAC_SECRET'],
+    },
+  )
+  // Mode uji mencetak kode OTP ke log. Tidak boleh sampai ke produksi
+  .refine((e) => !(e.NODE_ENV === 'production' && e.MAIL_DRY_RUN), {
+    message: 'tidak boleh aktif di production',
+    path: ['MAIL_DRY_RUN'],
   });
 
 export type Env = z.infer<typeof envSchema>;

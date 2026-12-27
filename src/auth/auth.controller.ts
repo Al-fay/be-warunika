@@ -14,6 +14,8 @@ import { CurrentUser } from './current-user.decorator.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RefreshTokenDto } from './dto/refresh-token.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
+import { OtpRequestDto } from './dto/otp-request.dto.js';
+import { OtpLoginDto } from './dto/otp-login.dto.js';
 
 @Controller('auth')
 export class AuthController {
@@ -35,6 +37,28 @@ export class AuthController {
   })
   login(@Body() dto: LoginDto, @Client() client: ClientInfo) {
     return this.auth.login(dto, client);
+  }
+
+  // Respons selalu sama, email terdaftar atau tidak
+  @Post('otp/request')
+  @HttpCode(202)
+  @Throttle({
+    default: { limit: 5, ttl: minutes(10), blockDuration: minutes(10) },
+  })
+  async otpRequest(@Body() dto: OtpRequestDto) {
+    await this.auth.requestOtp(dto.email, dto.purpose);
+    return {
+      message: 'Jika email terdaftar, kode sudah dikirim. Berlaku 10 menit.',
+    };
+  }
+
+  @Post('otp/login')
+  @HttpCode(200)
+  @Throttle({
+    default: { limit: 20, ttl: minutes(15), blockDuration: minutes(15) },
+  })
+  otpLogin(@Body() dto: OtpLoginDto, @Client() client: ClientInfo) {
+    return this.auth.loginWithOtp(dto, client);
   }
 
   // Dipanggil aplikasi tiap 15 menit sekali per pengguna. Beberapa kasir

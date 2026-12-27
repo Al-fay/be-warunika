@@ -6,6 +6,7 @@ import {
   index,
   pgEnum,
   pgTable,
+  smallint,
   text,
   timestamp,
   uniqueIndex,
@@ -46,6 +47,7 @@ export const users = pgTable(
     role: userRole('role').notNull().default('owner'),
     isActive: boolean('is_active').notNull().default(true),
     lastLoginAt: timestamptz('last_login_at'),
+    emailVerifiedAt: timestamptz('email_verified_at'),
     passwordChangedAt: timestamptz('password_changed_at')
       .notNull()
       .defaultNow(),
@@ -107,8 +109,29 @@ export const authEvents = pgTable(
   ],
 );
 
+export const otpPurpose = pgEnum('otp_purpose', ['login', 'reset_password']);
+
+export const otps = pgTable(
+  'otps',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    email: varchar('email', { length: 254 }).notNull(),
+    purpose: otpPurpose('purpose').notNull(),
+    codeHash: char('code_hash', { length: 64 }).notNull(),
+    attempts: smallint('attempts').notNull().default(0),
+    expiresAt: timestamptz('expires_at').notNull(),
+    createdAt: timestamptz('created_at').notNull().defaultNow(),
+  },
+  (t) => [
+    // Satu kode aktif per email dan keperluan. Tabel ini tidak bisa membengkak
+    uniqueIndex('otps_email_purpose_uq').on(t.email, t.purpose),
+    check('otps_email_lowercase', sql`${t.email} = lower(${t.email})`),
+  ],
+);
+
 export type Store = typeof stores.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Session = typeof sessions.$inferSelect;
 export type AuthEventType = (typeof authEventType.enumValues)[number];
 export type UserRole = (typeof userRole.enumValues)[number];
+export type OtpPurpose = (typeof otpPurpose.enumValues)[number];

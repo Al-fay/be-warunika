@@ -21,6 +21,9 @@ import type { LoginDto } from './dto/login.dto.js';
 import type { RegisterDto } from './dto/register.dto.js';
 import { PasswordService } from './password.service.js';
 import { TokenService } from './token.service.js';
+import type { OtpPurpose } from '../db/schema.js';
+import type { OtpLoginDto } from './dto/otp-login.dto.js';
+import { OtpService } from './otp.service.js';
 
 // Pesan SATU untuk semua jenis kegagalan login
 const LOGIN_FAILED = 'Email atau password salah';
@@ -57,6 +60,7 @@ export class AuthService {
     @Inject(DB) private readonly db: Database,
     private readonly passwords: PasswordService,
     private readonly tokens: TokenService,
+    private readonly otp: OtpService,
     private readonly config: ConfigService<Env, true>,
   ) {}
 
@@ -404,5 +408,59 @@ export class AuthService {
       storeId: user.storeId,
       storeName,
     };
+  }
+
+  /** Selalu hasilnya sama, email terdaftar atau tidak */
+  async requestOtp(email: string, purpose: OtpPurpose): Promise<void> {
+    const [u] = await this.db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.email, email), eq(users.isActive, true)))
+      .limit(1);
+
+    await this.otp.request(email, purpose, !!u);
+  }
+
+  async loginWithOtp(dto: OtpLoginDto, meta: ClientInfo): Promise<AuthResult> {
+    const ok = await this.otp.verify(dto.email, 'login', dto.code);
+
+    const rows = ok
+      ? await this.db
+          .select({ user: users, storeName: stores.name })
+          .from(users)
+          .innerJoin(stores, eq(stores.id, users.storeId))
+          .where(eq(users.email, dto.email))
+          .limit(1)
+      : [];
+    const found = rows[0];
+
+    // Kode salah, kedaluwarsa, habis percobaan, atau akun nonaktif: satu pesan
+    if (!found || !found.user.isActive) {
+      throw new UnauthorizedException('Kode salah atau kedaluwarsa');
+    }
+
+    // Kode dari email = bukti pemilik email. Sekalian menandai email terverifikasi
+    const now = new Date();
+    await this.db
+      .update(users)
+      .set({
+        lastLoginAt: now,
+        emailVerifiedAt: found.user.emailVerifiedAt ?? now,
+      })
+      .where(eq(users.id, found.user.id));
+
+    await this.record('login_success', meta, {
+      emailHash: this.emailHash(dto.email),
+      userId: found.user.id,
+    });
+
+    return this.issue(
+      this.db,
+      found.user,
+      found.storeName,
+      meta,
+      randomUUID(),
+      dto.deviceName,
+    );
   }
 }
