@@ -15,6 +15,34 @@
       "when": 1798351639244,
       "tag": "0001_otp",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798858477050,
+      "tag": "0002_password_reset",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798860062427,
+      "tag": "0003_google",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798860928719,
+      "tag": "0004_family_started",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798861428347,
+      "tag": "0005_verify_email",
+      "breakpoints": true
     }
   ]
 }

@@ -20,6 +20,10 @@ const COPY: Record<OtpPurpose, { subject: string; lead: string }> = {
     subject: 'Kode atur ulang password Warunika',
     lead: 'Kode untuk mengatur ulang password Warunika',
   },
+  verify_email: {
+    subject: 'Kode verifikasi email Warunika',
+    lead: 'Kode untuk memverifikasi email akun Warunika',
+  },
 };
 
 @Injectable()

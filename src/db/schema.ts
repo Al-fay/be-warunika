@@ -24,6 +24,7 @@ export const authEventType = pgEnum('auth_event_type', [
   'refresh_reuse',
   'logout',
   'logout_all',
+  'password_reset',
 ]);
 
 const timestamptz = (name: string) => timestamp(name, { withTimezone: true });
@@ -48,6 +49,7 @@ export const users = pgTable(
     isActive: boolean('is_active').notNull().default(true),
     lastLoginAt: timestamptz('last_login_at'),
     emailVerifiedAt: timestamptz('email_verified_at'),
+    googleSub: varchar('google_sub', { length: 255 }),
     passwordChangedAt: timestamptz('password_changed_at')
       .notNull()
       .defaultNow(),
@@ -61,6 +63,7 @@ export const users = pgTable(
     uniqueIndex('users_email_uq').on(t.email),
     index('users_store_idx').on(t.storeId),
     check('users_email_lowercase', sql`${t.email} = lower(${t.email})`),
+    uniqueIndex('users_google_sub_uq').on(t.googleSub),
   ],
 );
 
@@ -73,6 +76,7 @@ export const sessions = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     // Semua token turunan dari satu login punya familyId yang sama
     familyId: uuid('family_id').notNull(),
+    familyStartedAt: timestamptz('family_started_at').notNull().defaultNow(),
     // SHA-256 dari token, dalam hex. Token aslinya tidak pernah disimpan
     tokenHash: char('token_hash', { length: 64 }).notNull(),
     deviceName: varchar('device_name', { length: 100 }),
@@ -109,7 +113,11 @@ export const authEvents = pgTable(
   ],
 );
 
-export const otpPurpose = pgEnum('otp_purpose', ['login', 'reset_password']);
+export const otpPurpose = pgEnum('otp_purpose', [
+  'login',
+  'reset_password',
+  'verify_email',
+]);
 
 export const otps = pgTable(
   'otps',

@@ -10,6 +10,7 @@ import { AuthGuard } from './auth.guard.js';
 import { RolesGuard } from './roles.js';
 import { MailService } from './mail.service.js';
 import { OtpService } from './otp.service.js';
+import { GoogleService } from './google.service.js';
 
 @Module({
   imports: [
@@ -41,6 +42,7 @@ import { OtpService } from './otp.service.js';
     AuthService,
     AuthGuard,
     RolesGuard,
+    GoogleService,
   ],
   exports: [PasswordService, TokenService, AuthGuard, RolesGuard],
 })

@@ -12,6 +12,8 @@ export class OtpRequestDto {
   @MaxLength(254, { message: 'Format email tidak valid' })
   email!: string;
 
-  @IsIn(['login', 'reset_password'], { message: 'Keperluan tidak valid' })
+  @IsIn(['login', 'reset_password', 'verify_email'], {
+    message: 'Keperluan tidak valid',
+  })
   purpose!: OtpPurpose;
 }

@@ -1,22 +1,25 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   HttpException,
   HttpStatus,
   Inject,
   Injectable,
   Logger,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, count, eq, gt, isNull, max, min } from 'drizzle-orm';
-import { createHmac, randomUUID } from 'node:crypto';
+import { and, count, eq, gt, inArray, isNull, max } from 'drizzle-orm';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { ClientInfo } from '../common/client.decorator.js';
 import { isUniqueViolation } from '../common/db-errors.js';
 import type { Env } from '../config/env.js';
 import { DB, type Database } from '../db/db.module.js';
 import { authEvents, sessions, stores, users } from '../db/schema.js';
 import type { AuthEventType, User } from '../db/schema.js';
+import type { GoogleLoginDto } from './dto/google-login.dto.js';
 import type { LoginDto } from './dto/login.dto.js';
 import type { RegisterDto } from './dto/register.dto.js';
 import { PasswordService } from './password.service.js';
@@ -24,6 +27,10 @@ import { TokenService } from './token.service.js';
 import type { OtpPurpose } from '../db/schema.js';
 import type { OtpLoginDto } from './dto/otp-login.dto.js';
 import { OtpService } from './otp.service.js';
+import { MailService } from './mail.service.js';
+import { ResetPasswordDto } from './dto/reset-password.dto.js';
+import { GoogleService } from './google.service.js';
+import { VerifyRegistrationDto } from './dto/verify-registration.dto.js';
 
 // Pesan SATU untuk semua jenis kegagalan login
 const LOGIN_FAILED = 'Email atau password salah';
@@ -61,6 +68,8 @@ export class AuthService {
     private readonly passwords: PasswordService,
     private readonly tokens: TokenService,
     private readonly otp: OtpService,
+    private readonly mail: MailService,
+    private readonly google: GoogleService,
     private readonly config: ConfigService<Env, true>,
   ) {}
 
@@ -107,7 +116,7 @@ export class AuthService {
       .where(
         and(
           eq(authEvents.emailHash, emailHash),
-          eq(authEvents.type, 'login_success'),
+          inArray(authEvents.type, ['login_success', 'password_reset']),
         ),
       );
 
@@ -139,12 +148,14 @@ export class AuthService {
     meta: ClientInfo,
     familyId: string,
     deviceName?: string,
+    startedAt?: Date,
   ): Promise<AuthResult> {
     const refreshToken = TokenService.newRefreshToken();
 
     await executor.insert(sessions).values({
       userId: user.id,
       familyId,
+      familyStartedAt: startedAt,
       tokenHash: TokenService.hashRefreshToken(refreshToken), // yang disimpan hanya hash-nya
       deviceName: deviceName ?? null,
       ip: meta.ip,
@@ -168,7 +179,137 @@ export class AuthService {
     };
   }
 
-  async register(dto: RegisterDto, meta: ClientInfo): Promise<AuthResult> {
+  // Nama dari Google tidak dipercaya mentah-mentah
+  private cleanName(raw: string): string {
+    const clean = raw
+      .normalize('NFC')
+      .replace(/[\u0000-\u001F\u007F<>]/g, '')
+      .trim()
+      .slice(0, 100);
+    return clean.length >= 2 ? clean : 'Pengguna';
+  }
+
+  async loginWithGoogle(
+    dto: GoogleLoginDto,
+    meta: ClientInfo,
+  ): Promise<AuthResult> {
+    if (!this.google.enabled) {
+      throw new ServiceUnavailableException('Login Google belum diaktifkan');
+    }
+
+    let g;
+    try {
+      g = await this.google.verify(dto.idToken);
+    } catch {
+      // Sengaja seragam: kedaluwarsa, audience salah, dan palsu tidak dibedakan
+      throw new UnauthorizedException('Token Google tidak valid');
+    }
+
+    const find = () =>
+      this.db
+        .select({ user: users, storeName: stores.name })
+        .from(users)
+        .innerJoin(stores, eq(stores.id, users.storeId));
+
+    // 1. Sudah pernah tertaut ke akun Google ini
+    let [found] = await find().where(eq(users.googleSub, g.sub)).limit(1);
+
+    // 2. Belum tertaut: cocokkan lewat email
+    if (!found) {
+      [found] = await find().where(eq(users.email, g.email)).limit(1);
+
+      if (found) {
+        if (found.user.googleSub) {
+          throw new ConflictException(
+            'Email ini sudah tertaut ke akun Google lain',
+          );
+        }
+        // Google sudah membuktikan pemilik email. Password yang dibuat sebelum bukti
+        // ini (mungkin oleh penyerang) dibuang, jadi tidak ada lagi syarat "OTP dulu"
+        if (!found.user.emailVerifiedAt) {
+          await this.discardUnprovenCredentials(found.user.id);
+        }
+        await this.db
+          .update(users)
+          .set({ googleSub: g.sub })
+          .where(and(eq(users.id, found.user.id), isNull(users.googleSub)));
+      }
+    }
+
+    // 3. Pengguna baru: buat toko dan akun
+    if (!found) {
+      const name = this.cleanName(g.name);
+      // Password acak yang tidak pernah diketahui siapa pun. Pengguna bisa membuat
+      // password sungguhan nanti lewat "lupa password"
+      const passwordHash = await this.passwords.hash(
+        randomBytes(32).toString('hex'),
+      );
+
+      try {
+        found = await this.db.transaction(async (tx) => {
+          const [store] = await tx
+            .insert(stores)
+            .values({ name: dto.storeName ?? `Toko ${name}`.slice(0, 100) })
+            .returning();
+
+          const [user] = await tx
+            .insert(users)
+            .values({
+              storeId: store.id,
+              name,
+              email: g.email,
+              passwordHash,
+              role: 'owner',
+              googleSub: g.sub,
+              emailVerifiedAt: new Date(), // Google sudah memverifikasi email ini
+            })
+            .returning();
+
+          return { user, storeName: store.name };
+        });
+      } catch (e) {
+        // Dua permintaan pertama bersamaan: yang kedua kalah
+        if (isUniqueViolation(e)) {
+          throw new ConflictException(
+            'Akun sedang dibuat. Coba lagi sebentar.',
+          );
+        }
+        throw e;
+      }
+    }
+
+    if (!found.user.isActive) {
+      throw new UnauthorizedException('Akun tidak dapat digunakan');
+    }
+
+    const now = new Date();
+    await this.db
+      .update(users)
+      .set({
+        lastLoginAt: now,
+        emailVerifiedAt: found.user.emailVerifiedAt ?? now,
+      })
+      .where(eq(users.id, found.user.id));
+
+    await this.record('login_success', meta, {
+      emailHash: this.emailHash(g.email),
+      userId: found.user.id,
+    });
+
+    return this.issue(
+      this.db,
+      found.user,
+      found.storeName,
+      meta,
+      randomUUID(),
+      dto.deviceName,
+    );
+  }
+
+  async register(
+    dto: RegisterDto,
+    meta: ClientInfo,
+  ): Promise<{ message: string; email: string }> {
     const problem = this.passwords.validate(dto.password, { email: dto.email });
     if (problem) throw new BadRequestException(problem);
 
@@ -176,12 +317,45 @@ export class AuthService {
     const passwordHash = await this.passwords.hash(dto.password);
 
     try {
-      const result = await this.db.transaction(async (tx) => {
+      const userId = await this.db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select({
+            id: users.id,
+            storeId: users.storeId,
+            verifiedAt: users.emailVerifiedAt,
+          })
+          .from(users)
+          .where(eq(users.email, dto.email))
+          .limit(1);
+
+        if (existing?.verifiedAt)
+          throw new ConflictException('Email sudah terdaftar');
+
+        if (existing) {
+          // Email ini belum terbukti milik siapa pun, jadi pendaftar terbaru
+          // yang boleh memakainya. Aman karena verifikasi menuntut password-nya juga
+          const now = new Date();
+          await tx
+            .update(users)
+            .set({ name: dto.name, passwordHash, passwordChangedAt: now })
+            .where(eq(users.id, existing.id));
+          await tx
+            .update(stores)
+            .set({ name: dto.storeName })
+            .where(eq(stores.id, existing.storeId));
+          await tx
+            .update(sessions)
+            .set({ revokedAt: now })
+            .where(
+              and(eq(sessions.userId, existing.id), isNull(sessions.revokedAt)),
+            );
+          return existing.id;
+        }
+
         const [store] = await tx
           .insert(stores)
           .values({ name: dto.storeName })
           .returning();
-
         const [user] = await tx
           .insert(users)
           .values({
@@ -191,30 +365,25 @@ export class AuthService {
             passwordHash,
             role: 'owner', // tidak pernah dari input pengguna
           })
-          .returning();
-
-        const auth = await this.issue(
-          tx,
-          user,
-          store.name,
-          meta,
-          randomUUID(),
-          dto.deviceName,
-        );
-        return { auth, userId: user.id };
+          .returning({ id: users.id });
+        return user.id;
       });
 
       await this.record('register', meta, {
-        userId: result.userId,
+        userId,
         emailHash: this.emailHash(dto.email),
       });
-      return result.auth;
+      await this.otp.request(dto.email, 'verify_email', true);
     } catch (e) {
-      // Kalau transaksi gagal, toko yang baru dibuat ikut dibatalkan
       if (isUniqueViolation(e))
         throw new ConflictException('Email sudah terdaftar');
       throw e;
     }
+
+    return {
+      message: 'Kode verifikasi dikirim ke email. Berlaku 10 menit.',
+      email: dto.email,
+    };
   }
 
   async login(dto: LoginDto, meta: ClientInfo): Promise<AuthResult> {
@@ -258,6 +427,15 @@ export class AuthService {
     }
 
     const { user, storeName } = found;
+
+    if (!user.emailVerifiedAt) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        code: 'email_not_verified',
+        message:
+          'Email belum diverifikasi. Minta kode verifikasi baru, lalu masukkan kodenya.',
+      });
+    }
 
     // 5. Hash lama (cost lebih rendah) diganti saat login berhasil
     const upgrade = this.passwords.needsRehash(user.passwordHash)
@@ -315,13 +493,8 @@ export class AuthService {
     }
 
     // Kedaluwarsa, akun dinonaktifkan, atau sesi sudah lebih tua dari batas mutlak
-    const [family] = await this.db
-      .select({ start: min(sessions.createdAt) })
-      .from(sessions)
-      .where(eq(sessions.familyId, session.familyId));
-
     const tooOld =
-      !!family?.start && Date.now() - family.start.getTime() > MAX_SESSION_MS;
+      Date.now() - session.familyStartedAt.getTime() > MAX_SESSION_MS;
 
     if (session.expiresAt <= new Date() || !user.isActive || tooOld) {
       await this.revokeFamily(session.familyId);
@@ -352,6 +525,7 @@ export class AuthService {
         meta,
         session.familyId,
         session.deviceName ?? undefined,
+        session.familyStartedAt,
       );
     });
 
@@ -413,33 +587,49 @@ export class AuthService {
   /** Selalu hasilnya sama, email terdaftar atau tidak */
   async requestOtp(email: string, purpose: OtpPurpose): Promise<void> {
     const [u] = await this.db
-      .select({ id: users.id })
+      .select({ verifiedAt: users.emailVerifiedAt })
       .from(users)
       .where(and(eq(users.email, email), eq(users.isActive, true)))
       .limit(1);
 
-    await this.otp.request(email, purpose, !!u);
+    // Kode verifikasi hanya berarti untuk akun yang belum terverifikasi
+    const eligible = !!u && (purpose !== 'verify_email' || !u.verifiedAt);
+    await this.otp.request(email, purpose, eligible);
   }
 
-  async loginWithOtp(dto: OtpLoginDto, meta: ClientInfo): Promise<AuthResult> {
-    const ok = await this.otp.verify(dto.email, 'login', dto.code);
+  private findByEmail(email: string) {
+    return this.db
+      .select({ user: users, storeName: stores.name })
+      .from(users)
+      .innerJoin(stores, eq(stores.id, users.storeId))
+      .where(eq(users.email, email))
+      .limit(1);
+  }
 
-    const rows = ok
-      ? await this.db
-          .select({ user: users, storeName: stores.name })
-          .from(users)
-          .innerJoin(stores, eq(stores.id, users.storeId))
-          .where(eq(users.email, dto.email))
-          .limit(1)
-      : [];
-    const found = rows[0];
+  /** Password yang dibuat sebelum ada bukti pemilik email dibuang, begitu juga sesinya */
+  private async discardUnprovenCredentials(userId: string): Promise<void> {
+    const passwordHash = await this.passwords.hash(
+      randomBytes(32).toString('hex'),
+    );
+    const now = new Date();
 
-    // Kode salah, kedaluwarsa, habis percobaan, atau akun nonaktif: satu pesan
-    if (!found || !found.user.isActive) {
-      throw new UnauthorizedException('Kode salah atau kedaluwarsa');
-    }
+    await this.db.transaction(async (tx) => {
+      await tx
+        .update(users)
+        .set({ passwordHash, passwordChangedAt: now })
+        .where(eq(users.id, userId));
+      await tx
+        .update(sessions)
+        .set({ revokedAt: now })
+        .where(and(eq(sessions.userId, userId), isNull(sessions.revokedAt)));
+    });
+  }
 
-    // Kode dari email = bukti pemilik email. Sekalian menandai email terverifikasi
+  private async completeLogin(
+    found: { user: User; storeName: string },
+    dto: { email: string; deviceName?: string },
+    meta: ClientInfo,
+  ): Promise<AuthResult> {
     const now = new Date();
     await this.db
       .update(users)
@@ -462,5 +652,110 @@ export class AuthService {
       randomUUID(),
       dto.deviceName,
     );
+  }
+
+  async loginWithOtp(dto: OtpLoginDto, meta: ClientInfo): Promise<AuthResult> {
+    const ok = await this.otp.verify(dto.email, 'login', dto.code);
+    const [found] = ok ? await this.findByEmail(dto.email) : [];
+
+    // Kode salah, kedaluwarsa, habis percobaan, atau akun nonaktif: satu pesan
+    if (!found || !found.user.isActive) {
+      throw new UnauthorizedException('Kode salah atau kedaluwarsa');
+    }
+
+    // Pemilik email baru saja terbukti. Password lama (mungkin buatan penyerang) dibuang
+    if (!found.user.emailVerifiedAt) {
+      await this.discardUnprovenCredentials(found.user.id);
+    }
+    return this.completeLogin(found, dto, meta);
+  }
+
+  async verifyRegistration(
+    dto: VerifyRegistrationDto,
+    meta: ClientInfo,
+  ): Promise<AuthResult> {
+    const ok = await this.otp.verify(dto.email, 'verify_email', dto.code);
+    const [found] = ok ? await this.findByEmail(dto.email) : [];
+
+    // Selalu satu perbandingan bcrypt penuh, betul atau salah kodenya, supaya
+    // waktu respons tidak membocorkan apakah kodenya benar
+    const passwordOk = await this.passwords.verify(
+      dto.password,
+      found?.user.passwordHash ?? null,
+    );
+
+    if (!found || !found.user.isActive || !passwordOk) {
+      throw new UnauthorizedException('Kode salah atau kedaluwarsa');
+    }
+    return this.completeLogin(found, dto, meta);
+  }
+
+  async resetPassword(dto: ResetPasswordDto, meta: ClientInfo): Promise<void> {
+    // 1. Password lemah ditolak SEBELUM kode diperiksa, supaya salah ketik password
+    //    tidak menghabiskan 5 percobaan kode
+    const problem = this.passwords.validate(dto.newPassword, {
+      email: dto.email,
+    });
+    if (problem) throw new BadRequestException(problem);
+
+    // 2. Kode sekali pakai, maksimal 5 percobaan
+    const ok = await this.otp.verify(dto.email, 'reset_password', dto.code);
+
+    const [user] = ok
+      ? await this.db
+          .select({
+            id: users.id,
+            isActive: users.isActive,
+            verifiedAt: users.emailVerifiedAt,
+          })
+          .from(users)
+          .where(eq(users.email, dto.email))
+          .limit(1)
+      : [];
+
+    // Kode salah, kedaluwarsa, habis percobaan, atau akun nonaktif: satu pesan
+    if (!user || !user.isActive) {
+      throw new UnauthorizedException('Kode salah atau kedaluwarsa');
+    }
+
+    // 3. bcrypt baru dijalankan setelah kode terbukti benar. Tebakan kode
+    //    yang salah tidak memakan 250 ms CPU
+    const passwordHash = await this.passwords.hash(dto.newPassword);
+    const now = new Date();
+
+    // 4. Ganti password dan keluarkan semua perangkat dalam satu transaksi
+    await this.db.transaction(async (tx) => {
+      await tx
+        .update(users)
+        .set({
+          passwordHash,
+          passwordChangedAt: now,
+          emailVerifiedAt: user.verifiedAt ?? now, // kode dari email = bukti pemilik
+        })
+        .where(eq(users.id, user.id));
+
+      await tx
+        .update(sessions)
+        .set({ revokedAt: now })
+        .where(and(eq(sessions.userId, user.id), isNull(sessions.revokedAt)));
+    });
+
+    await this.record('password_reset', meta, {
+      userId: user.id,
+      emailHash: this.emailHash(dto.email),
+    });
+
+    // Pemberitahuan ke pemilik. Tidak ditunggu, dan gagal kirim tidak menggagalkan reset
+    void this.mail
+      .send(
+        dto.email,
+        'Password Warunika diubah',
+        'Password akun Warunika kamu baru saja diubah lewat fitur lupa password, ' +
+          'dan semua perangkat dikeluarkan dari akun.\n\n' +
+          'Kalau ini bukan kamu, segera atur ulang password lagi dan amankan akun emailmu.',
+      )
+      .catch((e: Error) =>
+        this.logger.error(`Gagal mengirim pemberitahuan reset: ${e.message}`),
+      );
   }
 }

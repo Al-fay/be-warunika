@@ -35,6 +35,22 @@ export const envSchema = z
         message: 'harus berupa URL postgresql://...',
       }),
 
+    GOOGLE_CLIENT_IDS: z
+      .string()
+      .default('')
+      .transform((s) =>
+        s
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean),
+      )
+      .refine(
+        (ids) => ids.every((id) => id.endsWith('.apps.googleusercontent.com')),
+        {
+          message: 'tiap ID harus berakhiran .apps.googleusercontent.com',
+        },
+      ),
+
     JWT_ACCESS_SECRET: secret,
     AUDIT_HMAC_SECRET: secret,
     JWT_ISSUER: z.string().min(1).default('be-warunika'),

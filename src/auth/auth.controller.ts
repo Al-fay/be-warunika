@@ -16,6 +16,9 @@ import { RefreshTokenDto } from './dto/refresh-token.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { OtpRequestDto } from './dto/otp-request.dto.js';
 import { OtpLoginDto } from './dto/otp-login.dto.js';
+import { ResetPasswordDto } from './dto/reset-password.dto.js';
+import { GoogleLoginDto } from './dto/google-login.dto.js';
+import { VerifyRegistrationDto } from './dto/verify-registration.dto.js';
 
 @Controller('auth')
 export class AuthController {
@@ -23,9 +26,22 @@ export class AuthController {
 
   // Membuat toko dan akun: jarang dipakai, jadi batasnya ketat
   @Post('register')
+  @HttpCode(202)
   @Throttle({ default: { limit: 5, ttl: hours(1), blockDuration: hours(1) } })
   register(@Body() dto: RegisterDto, @Client() client: ClientInfo) {
     return this.auth.register(dto, client);
+  }
+
+  @Post('register/verify')
+  @HttpCode(200)
+  @Throttle({
+    default: { limit: 20, ttl: minutes(15), blockDuration: minutes(15) },
+  })
+  verifyRegistration(
+    @Body() dto: VerifyRegistrationDto,
+    @Client() client: ClientInfo,
+  ) {
+    return this.auth.verifyRegistration(dto, client);
   }
 
   // 20 percobaan per 15 menit per IP. Perlindungan per akun dilakukan
@@ -37,6 +53,15 @@ export class AuthController {
   })
   login(@Body() dto: LoginDto, @Client() client: ClientInfo) {
     return this.auth.login(dto, client);
+  }
+
+  @Post('google')
+  @HttpCode(200)
+  @Throttle({
+    default: { limit: 20, ttl: minutes(15), blockDuration: minutes(15) },
+  })
+  google(@Body() dto: GoogleLoginDto, @Client() client: ClientInfo) {
+    return this.auth.loginWithGoogle(dto, client);
   }
 
   // Respons selalu sama, email terdaftar atau tidak
@@ -59,6 +84,18 @@ export class AuthController {
   })
   otpLogin(@Body() dto: OtpLoginDto, @Client() client: ClientInfo) {
     return this.auth.loginWithOtp(dto, client);
+  }
+
+  @Post('password/reset')
+  @HttpCode(204)
+  @Throttle({
+    default: { limit: 10, ttl: minutes(15), blockDuration: minutes(15) },
+  })
+  async resetPassword(
+    @Body() dto: ResetPasswordDto,
+    @Client() client: ClientInfo,
+  ) {
+    await this.auth.resetPassword(dto, client);
   }
 
   // Dipanggil aplikasi tiap 15 menit sekali per pengguna. Beberapa kasir
